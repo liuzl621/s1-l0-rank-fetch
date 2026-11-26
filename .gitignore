@@ -1,0 +1,19 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+
+# 数据与产物
+*.h5
+logs/
+*.log
+pytest-of-*/
+
+# 环境与编辑器
+.venv/
+venv/
+.idea/
+.vscode/
+.DS_Store
