@@ -1,16 +1,18 @@
 """第 4 段（规则部分）：L0 包 → rank / noise 数组。
 
-业务规格（与既有标定口径一致，属于"规则"而非实现细节）
-----------------------------------------------------
+业务规格
+--------
 1. S1C/S1D 的 IW3 每个 burst 被解码器拆成「8-packet 前置碎片 + 主块」两个 ECHO chunk。
    碎片不是独立 burst：它**不占** burst 排序编号，也不能单独当 rank 用。
-2. 有效 burst = 全部 swath 的 echo chunk 按 chunk 号升序合并排序编号 1..N 中的**偶数**
-   （官方 L1 AD 4.2.1.9；奇数 burst 的 rank 受 TxCal/TxHCalIso 影响）。
+2. **下载阶段不做 rank 筛选**：每个 swath 的全部主 echo chunk（碎片、chunk 0 除外）
+   都取 rank；不再按奇偶、不再按前一块校准类型筛选。chunk 0 的 rank 无前文，不取。
 3. rank 行数取 chunk metadata 的 ``Rank`` 列（IW1/2/3 = 9/8/10）；当前块的前一块若是
    **同一 burst** 的碎片，则 rank = 碎片全部行 + 本块头部剩余行，并要求同 swath、同距离点数。
 4. noise = 整个 noise chunk（不做任何切片），一块一个存储单元。
+5. 每景的完整 chunk 汇总（``get_chunks_summary`` 原样，所有 key）单独返回，
+   由存储层随景写入 H5；以后有可靠筛选标准时再基于它筛选。
 
-纯函数（``is_short_echo_fragment`` / ``select_valid_chunk_ids`` /
+纯函数（``is_short_echo_fragment`` / ``all_burst_chunk_ids`` /
 ``fragment_belongs_to_burst`` / ``splice_rank_rows``）不依赖解码器，单测直接覆盖；
 ``L0Scene`` 只负责 IO 编排。
 """
@@ -36,14 +38,12 @@ def is_short_echo_fragment(packet_count: int, signal_type_name: str) -> bool:
     return packet_count == SHORT_ECHO_PACKETS and signal_type_name.upper() == ECHO_SIGNAL_NAME
 
 
-def select_valid_chunk_ids(chunks_by_swath: dict[int, list[int]],
-                           fragment_ids: set[int],
-                           swath_num: int) -> list[int]:
-    """某 swath 的有效 burst chunk 号（碎片不参与排序，保留偶数排序编号）。"""
-    merged = sorted(set().union(*chunks_by_swath.values()) - set(fragment_ids))
-    ordinal = {chunk: idx for idx, chunk in enumerate(merged, start=1)}
+def all_burst_chunk_ids(chunks_by_swath: dict[int, list[int]],
+                        fragment_ids: set[int],
+                        swath_num: int) -> list[int]:
+    """某 swath 的全部主 burst chunk 号（碎片、chunk 0 除外，不做任何筛选）。"""
     return [chunk for chunk in chunks_by_swath[swath_num]
-            if chunk in ordinal and ordinal[chunk] % 2 == 0]
+            if chunk not in fragment_ids and chunk != 0]
 
 
 def fragment_belongs_to_burst(prev_ctx: tuple[int, int],
@@ -121,10 +121,15 @@ class L0Scene:
         return {"packets": packets, "swath_num": swath_num, "signal": signal,
                 "quads": quads, "rank": rank}
 
+    def chunks_summary(self) -> dict[str, list[int]]:
+        """完整 chunk 汇总（``get_chunks_summary`` 原样，所有 key，int 化）。"""
+        return {str(key): [int(c) for c in ids]
+                for key, ids in self._l0.get_chunks_summary().items()}
+
     # ── 选择 ─────────────────────────────────────────────────────────
-    def valid_burst_ids(self, swath_num: int) -> list[int]:
-        """该 swath 的有效 burst（官方 4.2.1.9：碎片不计号、保留偶数排序编号）。"""
-        return select_valid_chunk_ids(self.chunks_by_swath(), self.fragment_ids(), swath_num)
+    def all_burst_ids(self, swath_num: int) -> list[int]:
+        """该 swath 的全部主 burst（碎片、chunk 0 除外；不做任何 rank 筛选）。"""
+        return all_burst_chunk_ids(self.chunks_by_swath(), self.fragment_ids(), swath_num)
 
     # ── 解码 ─────────────────────────────────────────────────────────
     def _decode_rows(self, chunk_id: int, rows: int) -> np.ndarray:

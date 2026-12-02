@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 
 SCENE_STATUS_KEY = "status"
 SCENE_STATUS_DONE = "stored"
+SCENE_CHUNKS_KEY = "chunks_summary"
 
 
 class H5Store:
@@ -37,7 +38,8 @@ class H5Store:
         try:
             with h5py.File(h5_path, "r") as f:
                 return (scene in f
-                        and f[scene].attrs.get(SCENE_STATUS_KEY) == SCENE_STATUS_DONE)
+                        and f[scene].attrs.get(SCENE_STATUS_KEY) == SCENE_STATUS_DONE
+                        and SCENE_CHUNKS_KEY in f[scene].attrs)
         except OSError:
             return False
 
@@ -55,11 +57,16 @@ class H5Store:
 
     # ── 写入 ─────────────────────────────────────────────────────────
     def write_scene(self, h5_path: str, scene: str, data_type: str,
-                    swath: str, datasets: dict[str, np.ndarray]) -> None:
+                    swath: str, datasets: dict[str, np.ndarray],
+                    scene_attrs: dict | None = None) -> None:
         """把一组数据集以 ``<scene>/<data_type>/<swath>/<name>`` 原子写入。
 
         注意：写入时会**整组替换**该景分区 —— 调用方需保证“每景在每个 H5 文件里只写一次”
         （当前口径就是每文件只装一个 swath 的一种数据类型，所以天然成立）。
+
+        Args:
+            scene_attrs: 写到 ``<scene>`` group 上的属性（值须为 h5py 可存储类型，
+                如 str/int/float/ndarray）；当前用于 ``chunks_summary``（JSON 字符串）。
         """
         if not datasets:
             return
@@ -67,7 +74,11 @@ class H5Store:
         sandbox = os.path.join(self._temp_dir, f"sandbox_{uuid.uuid4().hex}.h5")
         try:
             with h5py.File(sandbox, "w") as fs:
-                group = fs.create_group(scene).create_group(data_type).create_group(swath)
+                scene_group = fs.create_group(scene)
+                if scene_attrs:
+                    for key, value in scene_attrs.items():
+                        scene_group.attrs[key] = value
+                group = scene_group.create_group(data_type).create_group(swath)
                 for name, array in datasets.items():
                     group.create_dataset(name, data=array, compression="gzip")
 

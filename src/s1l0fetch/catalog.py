@@ -76,6 +76,5 @@ def search(satellite: str, day: date, aoi: str | None = None) -> list[Scene]:
         scenes.append(Scene(name=name, url=props["url"], start_time=str(props.get("startTime", ""))))
 
     scenes.sort(key=lambda s: s.start_time)
-    logger.info("%s %s：检索到 %d 景（剔除非 0SDV/非目标卫星 %d 景）",
-                satellite, day, len(scenes), dropped)
+    logger.info("%s %s：检索到 %d 景（剔除非 0SDV/非目标卫星 %d 景）", satellite, day, len(scenes), dropped)
     return scenes

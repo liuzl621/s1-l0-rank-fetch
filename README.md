@@ -18,6 +18,7 @@ pytest                                                            # 测试
 /data2/liuzhiliang_data/rank_and_noise_h5_s1c/2025_10_01_s1c/
   cloud_rank_data_{vh,vv}_swath{1,2,3}[_noise]_s1c.h5
       <scene>/<sat>-iw-raw-s-<pol>/<swath>/b<chunk>_{rank|noise}
+      <scene>.attrs["chunks_summary"]   # 该景完整 chunk 汇总（JSON）
 /home/liuzhiliang/src/pulled_data/pull_cloud_data_2025_10_01_s1c/   # 临时：zips/dats/h5temp/heartbeat.json
 /home/liuzhiliang/src/s1-l0-rank-fetch/logs/{fetch,monitor}_<运行时间>_s1c.log
 ```
@@ -40,10 +41,14 @@ monitor 与 pipeline 同进程组，monitor 被 Ctrl-C / kill / 机器重启时�
 
 ## 口径（刻意为之，别"顺手修正"）
 
-- 8 packet 且 `Signal Type=ECHO` 的短块是 **burst 前置碎片**：不占排序编号、不算独立 burst。
-- 有效 burst = 全 swath 合并排序后的**偶数**编号。
+- 8 packet 且 `Signal Type=ECHO` 的短块是 **burst 前置碎片**：不算独立 burst；取 rank 时并入紧随其后的主块。
+- **下载阶段不做 rank 筛选**：每个 swath 的全部主 echo chunk（碎片、chunk 0 除外）都存；
+  不再按奇偶、不再按前一块校准类型筛。
+- 每景把 `get_chunks_summary()` 的完整 dict 以 JSON 写进 `<scene>` 属性 `chunks_summary`；
+  以后有可靠标准时再基于它筛选。
 - rank 行数取 chunk metadata 的 `Rank`（IW1/2/3 = 9/8/10）；前一块是该 burst 的碎片时拼接（要求同 swath、同距离点数）。
 - noise = 整块，不切片、不套碎片判据。
+- 旧版 H5（没有 `chunks_summary` 属性）会被视为未完成并重新下载。
 
 ## 测试
 

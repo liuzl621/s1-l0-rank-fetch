@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import shutil
@@ -285,25 +286,35 @@ def _handle_scene(scene: catalog.Scene, zip_path: str, cfg: RunConfig,
 
 def _store_polar(scene: catalog.Scene, dat_path: str, polar: str,
                  cfg: RunConfig, store: H5Store, hb: Heartbeat) -> int:
-    """把一个极化 dat 的 rank/noise 写入 6 个 H5（3 swath × rank/noise），返回分片数。"""
+    """把一个极化 dat 的 rank/noise 写入 6 个 H5（3 swath × rank/noise），返回分片数。
+
+    下载阶段不做 rank 筛选：每个 swath 的全部主 echo chunk（碎片、chunk 0 除外）
+    都写；该景的完整 chunk 汇总以 JSON 属性随景写入，供以后有可靠标准时筛选。
+    """
     hb.enter("decode", scene.name)
     l0 = l0rules.L0Scene(dat_path)
     data_type = f"{cfg.satellite}-iw-raw-s-{polar}"
-    bursts = {num: l0.valid_burst_ids(num) for num in SWATH_NUMBERS.values()}
+    bursts = {num: l0.all_burst_ids(num) for num in SWATH_NUMBERS.values()}
     noises = l0.noise_chunks_by_swath()
+    scene_attrs = {"chunks_summary": json.dumps(
+        l0.chunks_summary(), ensure_ascii=False, sort_keys=True)}
+    logger.info("%s %s：bursts=%s noises=%s", scene.name, polar,
+                {f"swath{n}": len(ids) for n, ids in bursts.items()},
+                {f"swath{n}": len(ids) for n, ids in noises.items()})
 
     written = 0
     for swath in SWATHS:
         num = SWATH_NUMBERS[swath]
         rank_ds = {f"b{cid}_rank": l0.rank_rows(cid) for cid in bursts[num]}
-        store.write_scene(cfg.h5_path(polar, swath, "rank"), scene.name, data_type, swath, rank_ds)
+        store.write_scene(cfg.h5_path(polar, swath, "rank"), scene.name, data_type, swath,
+                          rank_ds, scene_attrs=scene_attrs)
         written += 1
         hb.tick()
 
         noise_ds = {f"b{cid}_noise": l0.noise_block(cid) for cid in noises.get(num, [])}
         if noise_ds:
             store.write_scene(cfg.h5_path(polar, swath, "noise"), scene.name, data_type, swath,
-                              noise_ds)
+                              noise_ds, scene_attrs=scene_attrs)
             written += 1
         hb.tick()
     return written

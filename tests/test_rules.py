@@ -1,6 +1,7 @@
 """业务规则的纯函数回归（不联网、不碰解码器）。
 
-这些用例锁死四条口径：碎片判定、碎片不占排序号、奇偶保留偶数、rank 拼接与宽度校验。
+这些用例锁死三条口径：碎片判定、全部主 burst（碎片/chunk0 排除、不筛选）、
+rank 拼接与宽度校验。
 """
 
 from __future__ import annotations
@@ -9,9 +10,9 @@ import numpy as np
 import pytest
 
 from s1l0fetch.l0rules import (
+    all_burst_chunk_ids,
     fragment_belongs_to_burst,
     is_short_echo_fragment,
-    select_valid_chunk_ids,
     splice_rank_rows,
 )
 
@@ -31,36 +32,28 @@ def test_is_short_echo_fragment(packets, signal, expected):
 
 
 # ---------------------------------------------------------------------------
-# 有效 burst 选择
+# 全部主 burst（不做筛选）
 # ---------------------------------------------------------------------------
-def test_select_valid_without_fragments():
-    """S1A/S1B 结构：三 swath 交替、无碎片 → 步长 3，按全局排序号取偶数。"""
+def test_all_burst_without_fragments():
+    """S1A/S1B 结构：全部 echo chunk 都保留，仅排除 chunk 0。"""
     chunks = {10: [2, 8, 15], 11: [4, 11, 17], 12: [0, 6, 13]}
-    assert select_valid_chunk_ids(chunks, set(), 10) == [2, 15]
-    assert select_valid_chunk_ids(chunks, set(), 11) == [11]
-    assert select_valid_chunk_ids(chunks, set(), 12) == [6]
+    assert all_burst_chunk_ids(chunks, set(), 10) == [2, 8, 15]
+    assert all_burst_chunk_ids(chunks, set(), 11) == [4, 11, 17]
+    assert all_burst_chunk_ids(chunks, set(), 12) == [6, 13]
 
 
-def test_select_valid_excludes_fragments():
-    """S1C/S1D 结构：IW3 有 8-packet 碎片 → 碎片不占排序号，也不会被选中。"""
+def test_all_burst_excludes_fragments():
+    """S1C/S1D 结构：IW3 的 8-packet 碎片不算独立 burst；其余全保留。"""
     chunks = {10: [2, 10], 11: [4, 12], 12: [0, 7, 8, 14, 15]}
     fragments = {7, 14}
 
-    assert select_valid_chunk_ids(chunks, fragments, 10) == [2]
-    assert select_valid_chunk_ids(chunks, fragments, 11) == [12]
-    assert select_valid_chunk_ids(chunks, fragments, 12) == [8]
+    assert all_burst_chunk_ids(chunks, fragments, 10) == [2, 10]
+    assert all_burst_chunk_ids(chunks, fragments, 11) == [4, 12]
+    assert all_burst_chunk_ids(chunks, fragments, 12) == [8, 15]
 
-    picked = set().union(*(select_valid_chunk_ids(chunks, fragments, n) for n in chunks))
+    picked = set().union(*(all_burst_chunk_ids(chunks, fragments, n) for n in chunks))
     assert not (picked & fragments)
-
-
-def test_fragment_participation_breaks_parity():
-    """反证：碎片若参与排序，奇偶口径全乱（这正是必须排除的原因）。"""
-    chunks = {10: [2, 10], 11: [4, 12], 12: [0, 7, 8, 14, 15]}
-    with_frag = select_valid_chunk_ids(chunks, set(), 12)
-    without_frag = select_valid_chunk_ids(chunks, {7, 14}, 12)
-    assert with_frag != without_frag
-    assert 7 in with_frag or 14 in with_frag
+    assert 0 not in picked
 
 
 # ---------------------------------------------------------------------------

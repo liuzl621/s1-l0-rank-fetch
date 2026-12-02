@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import zipfile
 
@@ -55,14 +56,22 @@ def test_h5store_atomic_write_and_completion(tmp_path):
     assert store.scene_done(rank_h5 + noise_h5, scene) is False
 
     payload = {"b8_rank": np.arange(20, dtype=np.complex64).reshape(10, 2)}
-    store.write_scene(h5_path, scene, "s1c-iw-raw-s-vh", "swath2", payload)
+    chunks = {"echo_swath_10": [2], "cal_tx": [3]}
+    store.write_scene(h5_path, scene, "s1c-iw-raw-s-vh", "swath2", payload,
+                      scene_attrs={"chunks_summary": json.dumps(chunks)})
 
     with h5py.File(h5_path, "r") as f:
         assert f[scene].attrs["status"] == "stored"
+        assert json.loads(f[scene].attrs["chunks_summary"]) == chunks
         group = f[scene]["s1c-iw-raw-s-vh"]["swath2"]
         assert list(group) == ["b8_rank"]
         assert group["b8_rank"].shape == (10, 2)
         assert group["b8_rank"].dtype == np.complex64
+
+    # 旧版（只有 status、没有 chunks_summary）不算完成，会触发重新下载
+    legacy_h5 = str(tmp_path / "legacy.h5")
+    store.write_scene(legacy_h5, "LEGACY", "s1c-iw-raw-s-vh", "swath2", payload)
+    assert store.has_scene(legacy_h5, "LEGACY") is False
 
     # 沙箱文件不应残留
     assert not [n for n in os.listdir(tmp_path) if n.startswith("sandbox_")]
