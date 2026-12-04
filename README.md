@@ -10,7 +10,8 @@ PYTHONPATH=src python -m s1l0fetch run --start 2025-10-01 --days 1 # 仅业务�
 pytest                                                            # 测试
 ```
 
-下载并发 `--window 12` 景，解压/解码/写 H5 **串行**（避免 h5py 并发写）；单 ZIP 内部 `--threads 8` 个 Range 线程。
+下载并发 `--window 12` 景，单 ZIP 内部 `--threads 8` 个 Range 线程。每凑齐 4 景先并行解压+解码，
+再由**单线程**写 H5（避免 h5py 并发写）；解码/写入期间本批剩余下载继续在后台进行。
 
 ## 产物
 

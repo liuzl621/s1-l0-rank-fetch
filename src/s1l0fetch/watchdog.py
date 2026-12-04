@@ -74,6 +74,11 @@ class Heartbeat:
         self._phase_started = time.monotonic()
         self._bytes = 0
         self._last_tick = time.monotonic()
+        # 前台阶段（解码/写 H5）：激活后停滞判定只看前台进度，
+        # 后台下载线程的 tick_bg 不能掩盖前台卡死。
+        self._fg_stage = ""
+        self._fg_scene = ""
+        self._last_fg_tick = time.monotonic()
         self._paused_until = 0.0
         self._pause_reason = ""
         self._warned_at: tuple[str, str] | None = None
@@ -92,29 +97,67 @@ class Heartbeat:
             self._last_tick = time.monotonic()
 
     def tick(self, nbytes: int = 0) -> None:
-        """有数据推进（读写字节）。"""
+        """前台进度（解码/写 H5）；有前台阶段时同时刷新前台时间戳。"""
+        with self._lock:
+            now = time.monotonic()
+            self._last_tick = now
+            self._bytes += int(nbytes)
+            if self._fg_stage:
+                self._last_fg_tick = now
+
+    def tick_bg(self, nbytes: int = 0) -> None:
+        """后台进度（下载）：只累计字节，不刷新前台停滞判定。"""
         with self._lock:
             self._last_tick = time.monotonic()
             self._bytes += int(nbytes)
 
+    def foreground(self, stage: str, scene: str = "") -> None:
+        """进入前台阶段：此后的停滞只认 ``tick``，不认 ``tick_bg``。"""
+        with self._lock:
+            now = time.monotonic()
+            self._fg_stage = stage
+            self._fg_scene = scene
+            self._stage = stage
+            self._scene = scene
+            self._last_fg_tick = now
+            self._last_tick = now
+
+    def end_foreground(self) -> None:
+        """退出前台阶段：回到“任意进度（含后台下载）都算活着”。"""
+        with self._lock:
+            self._fg_stage = ""
+            self._fg_scene = ""
+            self._last_tick = time.monotonic()
+
     def advance(self) -> None:
         """一个景结束（不管成败）——ETA 看的是实际耗时，失败的景也占时间。"""
         with self._lock:
+            now = time.monotonic()
             self._done += 1
-            self._last_tick = time.monotonic()
+            self._last_tick = now
+            self._last_fg_tick = now
 
     def begin_phase(self, label: str, planned: int) -> None:
         """切到一个新的进度阶段（某一天 / 某一轮补跑），重置计数与计时。"""
         with self._lock:
+            now = time.monotonic()
             self._phase = label
             self._done = 0
             self._total = int(planned)
-            self._phase_started = time.monotonic()
-            self._last_tick = time.monotonic()
+            self._phase_started = now
+            self._last_tick = now
+            self._last_fg_tick = now
+            self._fg_stage = ""
+            self._fg_scene = ""
 
     def pause(self, seconds: float, reason: str = "") -> None:
-        """声明一段合理的静默（退避/冷却/补跑等待）：这期间照常刷新，不算卡死。"""
+        """声明一段合理的静默（退避/冷却/补跑等待）：这期间照常刷新，不算卡死。
+
+        前台阶段（解码/写 H5）激活时忽略：后台下载的退避不能掩盖前台卡死。
+        """
         with self._lock:
+            if self._fg_stage:
+                return
             until = time.monotonic() + max(0.0, float(seconds))
             self._paused_until = max(self._paused_until, until)
             self._pause_reason = reason
@@ -122,15 +165,18 @@ class Heartbeat:
 
     def resume(self) -> None:
         with self._lock:
+            now = time.monotonic()
             self._paused_until = 0.0
             self._pause_reason = ""
-            self._last_tick = time.monotonic()
+            self._last_tick = now
+            self._last_fg_tick = now
 
     # ── 观测 ─────────────────────────────────────────────────────────
     @property
     def idle_seconds(self) -> float:
+        """停滞时长：有前台阶段时只看前台，否则看任意进度（含下载）。"""
         with self._lock:
-            return time.monotonic() - self._last_tick
+            return time.monotonic() - (self._last_fg_tick if self._fg_stage else self._last_tick)
 
     def snapshot(self) -> dict:
         with self._lock:
@@ -138,18 +184,20 @@ class Heartbeat:
             paused = now < self._paused_until
             elapsed = now - self._phase_started
             eta = estimate_eta(elapsed, self._done, self._total)
+            idle = now - (self._last_fg_tick if self._fg_stage else self._last_tick)
             return {
                 "ts": time.time(),
                 "pid": os.getpid(),
                 "phase": self._phase,
-                "stage": self._stage,
-                "scene": self._scene,
+                "stage": self._fg_stage or self._stage,
+                "scene": self._fg_scene or self._scene,
+                "fg_stage": self._fg_stage,
                 "done": self._done,
                 "total": self._total,
                 "elapsed": round(elapsed, 1),
                 "eta_seconds": None if eta is None else round(eta, 1),
                 "bytes": self._bytes,
-                "idle_seconds": round(now - self._last_tick, 1),
+                "idle_seconds": round(idle, 1),
                 "paused": paused,
                 "pause_reason": self._pause_reason if paused else "",
             }

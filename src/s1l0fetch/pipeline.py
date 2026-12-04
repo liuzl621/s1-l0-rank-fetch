@@ -1,6 +1,7 @@
 """编排：检索 → 下载 ZIP → 解压 dat → 取 rank/noise → 写 H5。
 
-一条竖切到底的下载链路，外加三样**不改变业务口径**的横向能力：
+下载、解码、入库三段流水线：下载批内持续在后台进行，每凑齐若干景先并行
+解压+解码，再由单线程写 H5（h5py 不并发写）。外加三样**不改变业务口径**的横向能力：
 
 · 日志：全量写文件，终端只留 WARNING + 里程碑（``logsetup``）；
 · 心跳：阶段边界 / 每块数据打点；停滞超阈值即告警并**停止刷新心跳**，由 monitor 杀掉重启；
@@ -20,6 +21,9 @@ import threading
 import time
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass, field
+
+import numpy as np
 
 from . import auth as auth_mod
 from . import breaker as breaker_mod
@@ -29,6 +33,9 @@ from .h5store import H5Store
 from .watchdog import Heartbeat, ensure_single_instance
 
 logger = logging.getLogger(__name__)
+
+# 凑齐多少景开始并行解码（B 阶段）。下载线程在 B/C 期间继续跑。
+DECODE_GROUP_SIZE = 4
 
 
 # ---------------------------------------------------------------------------
@@ -73,7 +80,26 @@ def _run(cfg: RunConfig, limit: int | None, hb: Heartbeat) -> Counter:
     catalog_failed = 0
 
     def consume(items: list[catalog.Scene]) -> None:
-        """下载一批景并逐个入库（下载完的先处理，不等同批慢景）。"""
+        """下载一批景；每凑齐 4 景先并行解码（B），再单线程写 H5（C）。
+
+        主线程做 B/C 时，本批剩余下载任务在后台继续，A/B 天然重叠。
+        """
+        ready: list[tuple[catalog.Scene, str]] = []
+
+        def flush() -> None:
+            if not ready:
+                return
+            for scene, status, detail in _process_group(ready, cfg, store, hb, skipped):
+                if status == "failed":
+                    failed[scene.name] = scene
+                    logger.error("%s 处理失败：%s", scene.name, detail)
+                    continue
+                done.add(scene.name)
+                failed.pop(scene.name, None)
+                if status == "skipped":
+                    skipped_now.add(scene.name)
+            ready.clear()
+
         for scene, zip_path, error, is_network in _download_batch(items, cfg, auth, hb):
             if error:
                 failed[scene.name] = scene
@@ -83,17 +109,10 @@ def _run(cfg: RunConfig, limit: int | None, hb: Heartbeat) -> Counter:
                 hb.advance()
                 continue
             breaker.record_success()
-            status, detail = _handle_scene(scene, zip_path, cfg, store, hb, skipped)
-            if status == "failed":
-                failed[scene.name] = scene
-                logger.error("%s 处理失败：%s", scene.name, detail)
-                hb.advance()
-                continue
-            done.add(scene.name)
-            failed.pop(scene.name, None)
-            if status == "skipped":
-                skipped_now.add(scene.name)
-            hb.advance()
+            ready.append((scene, zip_path))
+            if len(ready) >= DECODE_GROUP_SIZE:
+                flush()
+        flush()
         _respect_breaker(cfg, breaker, hb)
 
     day_count = len(cfg.dates)
@@ -203,8 +222,8 @@ def _download_one(scene: catalog.Scene, cfg: RunConfig, auth: auth_mod.Auth,
         try:
             cookies = auth.ensure(scene.url)
             download.download_zip(scene.url, zip_path, cookies, cfg.threads_per_file,
-                                  on_bytes=hb.tick)
-            hb.tick()
+                                  on_bytes=hb.tick_bg)
+            hb.tick_bg()
             return zip_path, None, False
         except auth_mod.AuthError as exc:
             return None, f"AuthError: {exc}", False
@@ -242,58 +261,91 @@ def _respect_breaker(cfg: RunConfig, breaker: breaker_mod.Breaker, hb: Heartbeat
 
 
 # ---------------------------------------------------------------------------
-# 解压 + 提取 + 入库阶段（单景串行，避免 h5py 并发写）
+# 解码 + 入库阶段：4 景一组，B 并行解码、C 单线程写 H5
 # ---------------------------------------------------------------------------
-def _handle_scene(scene: catalog.Scene, zip_path: str, cfg: RunConfig,
-                  store: H5Store, hb: Heartbeat, skipped: set[str]) -> tuple[str, str]:
-    """处理一个已下载的景，返回 ``(status, detail)``；status ∈ ok/failed/skipped。"""
-    errors: list[str] = []
-    no_dat = 0
-    written = 0
+@dataclass
+class _PolarData:
+    """一个极化解码后的待写数据（只驻留内存，不落临时文件）。"""
+    rank: dict[str, dict[str, np.ndarray]]
+    noise: dict[str, dict[str, np.ndarray]]
+    scene_attrs: dict[str, str]
+
+
+@dataclass
+class _ScenePayload:
+    scene: catalog.Scene
+    polar: dict[str, _PolarData] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    no_dat: int = 0
+
+
+def _process_group(items: list[tuple[catalog.Scene, str]], cfg: RunConfig,
+                   store: H5Store, hb: Heartbeat,
+                   skipped: set[str]) -> list[tuple[catalog.Scene, str, str]]:
+    """一组已下载的景：B 并行解压+解码，C 单线程写 H5。"""
+    logger.info("============== 解码组：%d 景 ==============", len(items))
+    hb.foreground("decode", f"{len(items)} 景")
+    try:
+        with ThreadPoolExecutor(max_workers=len(items), thread_name_prefix="decode") as pool:
+            futures = [pool.submit(_decode_scene, scene, zip_path, cfg, hb)
+                       for scene, zip_path in items]
+            payloads = [future.result() for future in as_completed(futures)]
+    finally:
+        hb.end_foreground()
+
+    results: list[tuple[catalog.Scene, str, str]] = []
+    for payload in payloads:
+        hb.foreground("write", payload.scene.name)
+        try:
+            status, detail = _write_scene_payload(payload, cfg, store, hb, skipped)
+        finally:
+            hb.end_foreground()
+        hb.advance()
+        results.append((payload.scene, status, detail))
+    return results
+
+
+def _decode_scene(scene: catalog.Scene, zip_path: str, cfg: RunConfig,
+                  hb: Heartbeat) -> _ScenePayload:
+    """解压并解码一个景的两个极化；所有异常都收敛到 payload.errors。"""
+    payload = _ScenePayload(scene=scene)
     try:
         for polar in POLARIZATIONS:
-            hb.enter("extract", scene.name)
             try:
                 dat_path = extract.extract_dat(zip_path, cfg.satellite, polar, cfg.dat_dir,
                                                on_bytes=hb.tick)
             except extract.NoTargetError as exc:
-                no_dat += 1
-                errors.append(str(exc))
+                payload.no_dat += 1
+                payload.errors.append(str(exc))
                 continue
             except OSError as exc:
-                errors.append(f"解压失败({polar}): {exc}")
+                payload.errors.append(f"解压失败({polar}): {exc}")
                 continue
 
             try:
-                written += _store_polar(scene, dat_path, polar, cfg, store, hb)
-            except Exception as exc:                      # 解码/H5 写入失败：继续下一极化
-                errors.append(f"{polar}: {type(exc).__name__}: {exc}")
-                logger.exception("%s 处理 %s 失败", scene.name, polar)
+                payload.polar[polar] = _decode_polar(scene, dat_path, polar)
+            except Exception as exc:
+                payload.errors.append(f"{polar}: {type(exc).__name__}: {exc}")
+                logger.exception("%s 解码 %s 失败", scene.name, polar)
             finally:
                 _remove(dat_path)
+    except Exception as exc:                          # 单景意外不拖垮整组
+        payload.errors.append(f"{type(exc).__name__}: {exc}")
+        logger.exception("%s 解码阶段异常", scene.name)
     finally:
         _keep_or_drop_zip(zip_path, cfg)
 
-    if no_dat == len(POLARIZATIONS):
-        _append_skipped(cfg.skipped_file, scene.name, skipped)
-        logsetup.ui("⚠ %s：ZIP 内无 0SDV 测量 dat，永久跳过", scene.name)
-        return "skipped", "无 measurement dat"
-    if errors:
-        return "failed", "；".join(errors)
-    logsetup.ui("✓ %s 完成：%d 个 H5 分片", scene.name, written)
-    return "ok", ""
+    hb.tick()
+    return payload
 
 
-def _store_polar(scene: catalog.Scene, dat_path: str, polar: str,
-                 cfg: RunConfig, store: H5Store, hb: Heartbeat) -> int:
-    """把一个极化 dat 的 rank/noise 写入 6 个 H5（3 swath × rank/noise），返回分片数。
+def _decode_polar(scene: catalog.Scene, dat_path: str, polar: str) -> _PolarData:
+    """把一个极化 dat 解码成待写数组（不碰 H5）。
 
     下载阶段不做 rank 筛选：每个 swath 的全部主 echo chunk（碎片、chunk 0 除外）
-    都写；该景的完整 chunk 汇总以 JSON 属性随景写入，供以后有可靠标准时筛选。
+    都取；完整 chunk 汇总以 JSON 字符串随景写入，供以后有可靠标准时筛选。
     """
-    hb.enter("decode", scene.name)
     l0 = l0rules.L0Scene(dat_path)
-    data_type = f"{cfg.satellite}-iw-raw-s-{polar}"
     bursts = {num: l0.all_burst_ids(num) for num in SWATH_NUMBERS.values()}
     noises = l0.noise_chunks_by_swath()
     scene_attrs = {"chunks_summary": json.dumps(
@@ -302,19 +354,52 @@ def _store_polar(scene: catalog.Scene, dat_path: str, polar: str,
                 {f"swath{n}": len(ids) for n, ids in bursts.items()},
                 {f"swath{n}": len(ids) for n, ids in noises.items()})
 
-    written = 0
+    rank: dict[str, dict[str, np.ndarray]] = {}
+    noise: dict[str, dict[str, np.ndarray]] = {}
     for swath in SWATHS:
         num = SWATH_NUMBERS[swath]
-        rank_ds = {f"b{cid}_rank": l0.rank_rows(cid) for cid in bursts[num]}
+        rank[swath] = {f"b{cid}_rank": l0.rank_rows(cid) for cid in bursts[num]}
+        noise[swath] = {f"b{cid}_noise": l0.noise_block(cid) for cid in noises.get(num, [])}
+    return _PolarData(rank=rank, noise=noise, scene_attrs=scene_attrs)
+
+
+def _write_scene_payload(payload: _ScenePayload, cfg: RunConfig, store: H5Store,
+                         hb: Heartbeat, skipped: set[str]) -> tuple[str, str]:
+    """把一个景的解码结果写入 H5，返回 ``(status, detail)``。"""
+    if payload.no_dat == len(POLARIZATIONS):
+        _append_skipped(cfg.skipped_file, payload.scene.name, skipped)
+        logsetup.ui("⚠ %s：ZIP 内无 0SDV 测量 dat，永久跳过", payload.scene.name)
+        return "skipped", "无 measurement dat"
+
+    written = 0
+    for polar, pdata in payload.polar.items():
+        try:
+            written += _write_polar(payload.scene, pdata, polar, cfg, store, hb)
+        except Exception as exc:                      # 单极化失败：继续下一极化
+            payload.errors.append(f"{polar}: {type(exc).__name__}: {exc}")
+            logger.exception("%s 写入 %s 失败", payload.scene.name, polar)
+
+    if payload.errors:
+        return "failed", "；".join(payload.errors)
+    logsetup.ui("✓ %s 完成：%d 个 H5 分片", payload.scene.name, written)
+    return "ok", ""
+
+
+def _write_polar(scene: catalog.Scene, pdata: _PolarData, polar: str,
+                 cfg: RunConfig, store: H5Store, hb: Heartbeat) -> int:
+    """把一个极化的 rank/noise 写入 6 个 H5（3 swath × rank/noise），返回分片数。"""
+    data_type = f"{cfg.satellite}-iw-raw-s-{polar}"
+    written = 0
+    for swath in SWATHS:
         store.write_scene(cfg.h5_path(polar, swath, "rank"), scene.name, data_type, swath,
-                          rank_ds, scene_attrs=scene_attrs)
+                          pdata.rank[swath], scene_attrs=pdata.scene_attrs)
         written += 1
         hb.tick()
 
-        noise_ds = {f"b{cid}_noise": l0.noise_block(cid) for cid in noises.get(num, [])}
+        noise_ds = pdata.noise.get(swath, {})
         if noise_ds:
             store.write_scene(cfg.h5_path(polar, swath, "noise"), scene.name, data_type, swath,
-                              noise_ds, scene_attrs=scene_attrs)
+                              noise_ds, scene_attrs=pdata.scene_attrs)
             written += 1
         hb.tick()
     return written

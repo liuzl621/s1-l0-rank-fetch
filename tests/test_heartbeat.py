@@ -76,6 +76,56 @@ def test_progress_resets_idle(tmp_path):
         hb.stop()
 
 
+def test_background_tick_does_not_mask_foreground_stall(tmp_path):
+    """A/B 重叠：后台下载只累计字节，不能给卡死的前台续命。"""
+    hb = _hb(tmp_path)
+    try:
+        hb.foreground("write", "S1C_X")
+        time.sleep(0.2)
+        for _ in range(5):
+            hb.tick_bg(1024)
+            time.sleep(0.03)
+        assert hb.idle_seconds > 0.15
+        hb.tick()                            # 真正的前台进度才能清零
+        assert hb.idle_seconds < 0.15
+    finally:
+        hb.stop()
+
+
+def test_foreground_pause_is_ignored(tmp_path):
+    """后台下载的重试退避不能把前台卡死标记成“合理静默”。"""
+    hb = _hb(tmp_path)
+    try:
+        hb.foreground("write", "S1C_X")
+        hb.pause(10.0, "下载重试退避")
+        assert hb.snapshot()["paused"] is False
+    finally:
+        hb.stop()
+
+
+def test_foreground_stage_wins_display(tmp_path):
+    hb = _hb(tmp_path)
+    try:
+        hb.foreground("write", "S1C_X")
+        hb.enter("download", "S1C_Y")        # 后台线程同时报了下载阶段
+        snap = hb.snapshot()
+        assert (snap["stage"], snap["scene"]) == ("write", "S1C_X")
+        assert snap["fg_stage"] == "write"
+    finally:
+        hb.stop()
+
+
+def test_end_foreground_restores_background_progress(tmp_path):
+    hb = _hb(tmp_path)
+    try:
+        hb.foreground("decode", "4 景")
+        hb.end_foreground()
+        hb.tick_bg(1024)
+        assert hb.idle_seconds < 0.05
+    finally:
+        hb.stop()
+
+
 def test_ensure_single_instance_rejects_live_pid(tmp_path):
     # 必须是"别的存活进程"：本进程自己的 pid 会被跳过（同一进程重复调 run 的容忍）
     proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
