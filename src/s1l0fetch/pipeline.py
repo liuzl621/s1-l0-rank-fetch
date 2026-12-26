@@ -323,7 +323,7 @@ def _decode_scene(scene: catalog.Scene, zip_path: str, cfg: RunConfig,
                 continue
 
             try:
-                payload.polar[polar] = _decode_polar(scene, dat_path, polar)
+                payload.polar[polar] = _decode_polar(scene, dat_path, polar, cfg.satellite)
             except Exception as exc:
                 payload.errors.append(f"{polar}: {type(exc).__name__}: {exc}")
                 logger.exception("%s 解码 %s 失败", scene.name, polar)
@@ -339,13 +339,15 @@ def _decode_scene(scene: catalog.Scene, zip_path: str, cfg: RunConfig,
     return payload
 
 
-def _decode_polar(scene: catalog.Scene, dat_path: str, polar: str) -> _PolarData:
+def _decode_polar(scene: catalog.Scene, dat_path: str, polar: str,
+                  satellite: str) -> _PolarData:
     """把一个极化 dat 解码成待写数组（不碰 H5）。
 
     下载阶段不做 rank 筛选：每个 swath 的全部主 echo chunk（碎片、chunk 0 除外）
     都取；完整 chunk 汇总以 JSON 字符串随景写入，供以后有可靠标准时筛选。
+    noise chunk 有就存、没有就跳过（S1A 大部分景没有）。
     """
-    l0 = l0rules.L0Scene(dat_path)
+    l0 = l0rules.L0Scene(dat_path, satellite)
     bursts = {num: l0.all_burst_ids(num) for num in SWATH_NUMBERS.values()}
     noises = l0.noise_chunks_by_swath()
     scene_attrs = {"chunks_summary": json.dumps(

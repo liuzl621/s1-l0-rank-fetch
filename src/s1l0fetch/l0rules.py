@@ -2,13 +2,16 @@
 
 业务规格
 --------
-1. S1C/S1D 的 IW3 每个 burst 被解码器拆成「8-packet 前置碎片 + 主块」两个 ECHO chunk。
-   碎片不是独立 burst：它**不占** burst 排序编号，也不能单独当 rank 用。
+1. 8-packet 前置碎片是 **S1C/S1D** IW3 特有的：每个 burst 被解码器拆成
+   「8-packet 前置碎片 + 主块」两个 ECHO chunk，碎片不是独立 burst。
+   **S1A 没有碎片**：每个 echo chunk 就是独立 burst。
 2. **下载阶段不做 rank 筛选**：每个 swath 的全部主 echo chunk（碎片、chunk 0 除外）
    都取 rank；不再按奇偶、不再按前一块校准类型筛选。chunk 0 的 rank 无前文，不取。
 3. rank 行数取 chunk metadata 的 ``Rank`` 列（IW1/2/3 = 9/8/10）；当前块的前一块若是
-   **同一 burst** 的碎片，则 rank = 碎片全部行 + 本块头部剩余行，并要求同 swath、同距离点数。
-4. noise = 整个 noise chunk（不做任何切片），一块一个存储单元。
+   同一 burst 的碎片（仅 S1C/S1D），则 rank = 碎片全部行 + 本块头部剩余行，
+   并要求同 swath、同距离点数。
+4. noise = 整个 noise chunk（不做任何切片），一块一个存储单元；S1A 大部分景没有
+   noise chunk，有就存、没有就跳过。
 5. 每景的完整 chunk 汇总（``get_chunks_summary`` 原样，所有 key）单独返回，
    由存储层随景写入 H5；以后有可靠筛选标准时再基于它筛选。
 
@@ -23,6 +26,8 @@ import logging
 
 import numpy as np
 import sentinel1decoder
+
+from .config import FRAGMENT_SATELLITES
 
 logger = logging.getLogger(__name__)
 
@@ -70,8 +75,10 @@ class L0Scene:
     （只解 rank 头部若干行，不整块解码；``Level0Decoder`` 构建是惰性的，开销可忽略）。
     """
 
-    def __init__(self, dat_path: str) -> None:
+    def __init__(self, dat_path: str, satellite: str) -> None:
         self.path = dat_path
+        self.satellite = satellite.lower()
+        self._has_fragments = self.satellite in FRAGMENT_SATELLITES
         self._l0 = sentinel1decoder.Level0File(dat_path)
         self._decoder = sentinel1decoder.Level0Decoder(dat_path)
         self._meta_cache: dict[int, "object"] = {}
@@ -110,7 +117,9 @@ class L0Scene:
                 for num in (10, 11, 12)}
 
     def fragment_ids(self) -> set[int]:
-        """全部 8-packet 前置碎片的 chunk 号。"""
+        """全部 8-packet 前置碎片的 chunk 号（仅 S1C/S1D；S1A 恒为空集）。"""
+        if not self._has_fragments:
+            return set()
         chunks = self.chunks_by_swath()
         return {chunk for ids in chunks.values() for chunk in ids
                 if is_short_echo_fragment(self._ctx(chunk)[0], self._ctx(chunk)[2])}
@@ -141,9 +150,14 @@ class L0Scene:
         return self._decoder.decode_packets(meta.iloc[:n])
 
     def rank_rows(self, chunk_id: int) -> np.ndarray:
-        """该 burst 的 rank 回波（碎片 + 主块头部拼接后为 ``Rank`` 行）。"""
+        """该 burst 的 rank 回波（碎片 + 主块头部拼接后为 ``Rank`` 行）。
+
+        S1A 无碎片：直接取本块头部 ``Rank`` 行，不做任何拼接。
+        """
         _, swath, _, quads, rank = self._ctx(chunk_id)
         own_head = self._decode_rows(chunk_id, rank)
+        if not self._has_fragments:
+            return own_head
 
         prev = chunk_id - 1
         if prev < 0 or prev not in self._l0.acquisition_chunks:

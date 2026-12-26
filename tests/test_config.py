@@ -34,10 +34,14 @@ def test_paths_carry_satellite_suffix():
 
 
 def test_h5_base_is_bucketed_by_satellite():
-    """基目录按卫星分桶：rank_and_noise_h5_s1c / rank_and_noise_h5_s1d。"""
+    """基目录按卫星分桶：rank_and_noise_h5_s1a / _s1c / _s1d。"""
+    s1a = _cfg(satellite="s1a")
     s1c = _cfg()
     s1d = _cfg(satellite="s1d")
 
+    assert s1a.h5_dir == "/data2/liuzhiliang_data/rank_and_noise_h5_s1a/2025_10_01_s1a"
+    assert s1a.h5_path("vh", "swath2", "rank").endswith(
+        "cloud_rank_data_vh_swath2_s1a.h5")
     assert s1c.h5_dir == "/data2/liuzhiliang_data/rank_and_noise_h5_s1c/2025_10_01_s1c"
     assert s1d.h5_dir == "/data2/liuzhiliang_data/rank_and_noise_h5_s1d/2025_10_01_s1d"
     assert s1d.h5_path("vh", "swath2", "noise").endswith(
@@ -84,7 +88,7 @@ def test_keep_zip_dir_defaults_to_off_and_requires_absolute_path():
 
 def test_invalid_parameters_rejected():
     with pytest.raises(ValueError):
-        _cfg(satellite="s1a")
+        _cfg(satellite="s1b")
     with pytest.raises(ValueError):
         _cfg(days=0)
     with pytest.raises(ValueError):

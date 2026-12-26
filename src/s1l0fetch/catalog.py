@@ -31,7 +31,7 @@ class Scene:
 
 
 def _platform(satellite: str):
-    """把 ``s1c`` 映射成 ``asf.PLATFORM.SENTINEL1C``；枚举缺失时返回 None（走景名前缀兜底）。"""
+    """把 ``s1a``/``s1c``/``s1d`` 映射成对应 ASF 平台枚举；缺失时返回 None（走景名前缀兜底）。"""
     name = f"SENTINEL1{satellite[-1].upper()}"
     platform = getattr(asf.PLATFORM, name, None)
     if platform is None:

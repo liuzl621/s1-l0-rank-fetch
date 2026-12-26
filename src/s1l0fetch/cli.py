@@ -39,7 +39,7 @@ def _positive_int(text: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="s1l0fetch",
-        description="Sentinel-1C/1D Level-0 整包下载 → 解压 → rank/noise H5（纯下载链路）",
+        description="Sentinel-1A/1C/1D Level-0 整包下载 → 解压 → rank/noise H5（纯下载链路）",
         epilog="子命令：monitor（默认，守护 pipeline）/ run（只跑业务进程）",
     )
     parser.add_argument("--satellite", default="s1c", choices=list(SUPPORTED_SATELLITES),

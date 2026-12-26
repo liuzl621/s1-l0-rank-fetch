@@ -29,7 +29,7 @@ pytestmark = pytest.mark.skipif(
 
 @pytest.fixture(scope="module")
 def scene() -> L0Scene:
-    return L0Scene(DAT)
+    return L0Scene(DAT, "s1c")
 
 
 def test_fragments_exist_and_not_stored(scene: L0Scene):

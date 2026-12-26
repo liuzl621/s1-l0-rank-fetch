@@ -7,12 +7,14 @@ from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
 # ── 固定口径（不做配置项）───────────────────────────────────────────────
-# S1C/S1D 的 IW RAW 只有这三个 swath 的 echo/noise，必须全做
+# IW RAW 的 echo/noise 都只有这三个 swath，必须全做
 SWATHS: tuple[str, ...] = ("swath1", "swath2", "swath3")
 SWATH_NUMBERS: dict[str, int] = {"swath1": 10, "swath2": 11, "swath3": 12}
 # 0SDV = VV+VH 双极化；两种都要入库
 POLARIZATIONS: tuple[str, ...] = ("vh", "vv")
-SUPPORTED_SATELLITES: tuple[str, ...] = ("s1c", "s1d")
+SUPPORTED_SATELLITES: tuple[str, ...] = ("s1a", "s1c", "s1d")
+# IW3 的 8-packet 前置碎片只有 S1C/S1D 有；S1A 每个 echo chunk 就是独立 burst
+FRAGMENT_SATELLITES: tuple[str, ...] = ("s1c", "s1d")
 
 DEFAULT_H5_ROOT = os.environ.get("S1L0FETCH_H5_ROOT", "/data2/liuzhiliang_data")
 _H5_BASE_OVERRIDE = os.environ.get("S1L0FETCH_H5_BASE")   # 可选：显式覆盖，不再按卫星分桶
@@ -40,7 +42,7 @@ def _now_tag() -> str:
 
 
 def default_h5_base(satellite: str) -> str:
-    """默认 H5 基目录：按卫星分桶（``rank_and_noise_h5_s1c`` / ``rank_and_noise_h5_s1d``）。"""
+    """默认 H5 基目录：按卫星分桶（``rank_and_noise_h5_s1a`` / ``_s1c`` / ``_s1d``）。"""
     if _H5_BASE_OVERRIDE:
         return _H5_BASE_OVERRIDE
     return os.path.join(DEFAULT_H5_ROOT, f"rank_and_noise_h5_{satellite}")
@@ -51,7 +53,7 @@ class RunConfig:
     """一次下载运行的全部参数。
 
     Attributes:
-        satellite: ``s1c`` / ``s1d``（ASF 平台枚举与 dat/景名后缀都由它派生）。
+        satellite: ``s1a`` / ``s1c`` / ``s1d``（ASF 平台枚举与 dat/景名后缀都由它派生）。
         start: 起始日期（H5 目录与临时目录都用它命名）。
         days: 连续处理多少天。
         h5_base: H5 输出基目录；每次运行写到 ``<h5_base>/<起始日期>_<sat>``。

@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "s1-l0-rank-fetch"
 version = "0.1.0"
-description = "Sentinel-1C/1D Level-0 整包下载 -> 解压 -> rank/noise H5 的纯下载链路"
+description = "Sentinel-1A/1C/1D Level-0 整包下载 -> 解压 -> rank/noise H5 的纯下载链路"
 readme = "README.md"
 authors = [{ name = "liuzhiliang" }]
 requires-python = ">=3.10"
